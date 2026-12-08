@@ -1,0 +1,348 @@
+name: build
+
+# Builds the PostgreSQL extension and the client distributions, runs the
+# offline test suite on two Linux architectures, and — when the run is started
+# by a v* tag push — publishes the artifacts to a GitHub Release together with
+# SHA-256 digests and self-contained release notes.  A manual workflow_dispatch
+# run builds and tests only; nothing is published and no release is created.
+#
+# Publishing to package registries (PyPI / npm) is intentionally absent.  The
+# client packages contain no native code; the server extension bundles are
+# convenience installs for PostgreSQL 18 on Linux, and other configurations
+# build from source (see README.md).
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Extension and clients (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # ARM64 matches the primary verification environment; x86_64 exercises
+        # the remaining NGT comparator paths.
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      PGVECTOR_VERSION: v0.8.7
+      PG_BIN: /usr/lib/postgresql/18/bin
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL 18 and build tools
+        run: |
+          # Ubuntu 24.04 ships PostgreSQL 16 only; PostgreSQL 18 comes from the
+          # PGDG apt repository (https://www.postgresql.org/download/linux/ubuntu/).
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            --fail https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          sudo sh -c "echo 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $VERSION_CODENAME-pgdg main' > /etc/apt/sources.list.d/pgdg.list"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            postgresql-18 postgresql-server-dev-18 build-essential cmake
+          # scripts/test-local.sh installs the extension as the runner user;
+          # hand the throwaway runner trees to that user instead of using sudo
+          # inside the script.  The include tree is needed by pgvector's
+          # extension-header install.
+          sudo chown -R "$(id -un):" /usr/lib/postgresql/18 \
+            /usr/share/postgresql/18 /usr/include/postgresql/18
+          echo "$PG_BIN" >> "$GITHUB_PATH"
+
+      - name: Install pgvector (${{ env.PGVECTOR_VERSION }})
+        run: |
+          git clone --depth 1 --branch "$PGVECTOR_VERSION" \
+            https://github.com/pgvector/pgvector.git /tmp/pgvector
+          # The build output is mirrored to a file and re-emitted as error
+          # annotations on failure, so the actual compiler/make error is
+          # readable from the check-run API without authentication.
+          set -o pipefail
+          if ! make -C /tmp/pgvector with_llvm=no install 2>&1 | tee /tmp/pgvector-install.log; then
+            tail -12 /tmp/pgvector-install.log | while IFS= read -r line; do
+              echo "::error::pgvector install: $line"
+            done
+            exit 1
+          fi
+
+      - name: Ensure pinned NGT source
+        run: |
+          # A committed vendor/NGT checkout arrives without its .git directory,
+          # and fetch-ngt.sh verifies the pin through git; refetch in that case.
+          [[ -e vendor/NGT/.git ]] || rm -rf vendor/NGT
+          bash scripts/fetch-ngt.sh
+
+      - name: Record the extension version
+        run: |
+          VER=$(awk -F"'" '/default_version/{print $2}' pg_ngt.control)
+          case "$VER" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::unexpected default_version in pg_ngt.control: $VER"; exit 1 ;;
+          esac
+          echo "PGNGT_VERSION=$VER" >> "$GITHUB_ENV"
+
+      - name: Build NGT and the extension
+        run: |
+          set -o pipefail
+          if ! JOBS="$(nproc)" bash scripts/build-ngt.sh 2>&1 | tee /tmp/build-ngt.log; then
+            tail -12 /tmp/build-ngt.log | while IFS= read -r line; do
+              echo "::error::build-ngt: $line"
+            done
+            exit 1
+          fi
+          # with_llvm=no: the extension ships no bitcode, so skip the clang
+          # bitcode that PGXS emits for LLVM-enabled servers.
+          if ! make -j"$(nproc)" with_llvm=no install 2>&1 | tee /tmp/make-install.log; then
+            tail -12 /tmp/make-install.log | while IFS= read -r line; do
+              echo "::error::make install: $line"
+            done
+            exit 1
+          fi
+
+      - name: Native engine test
+        run: make test-engine
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build Python distribution
+        run: |
+          python3 -m pip install build
+          python3 -m build --sdist --wheel --outdir dist .
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build npm distribution
+        run: npm pack ./javascript --ignore-scripts --pack-destination dist
+
+      - name: Build Go source archive
+        run: python3 scripts/package-go.py
+
+      - name: Package the server extension bundle
+        run: |
+          # Administrator convenience bundle for PostgreSQL 18 on this
+          # architecture: shared library, control and SQL files, and the
+          # full license set (NGT is statically linked, Apache-2.0).
+          PKGLIB=$(pg_config --pkglibdir)
+          SHARE=$(pg_config --sharedir)/extension
+          ARCH=$(uname -m)
+          DIR="pg-ngt-$PGNGT_VERSION-pg18-linux-$ARCH"
+          mkdir -p "$DIR/lib" "$DIR/share/extension" "$DIR/share/doc"
+          cp "$PKGLIB/pg_ngt.so" "$DIR/lib/"
+          cp "$SHARE/pg_ngt.control" "$DIR/share/extension/"
+          cp "$SHARE"/pg_ngt--*.sql "$DIR/share/extension/"
+          cp build/licenses/NGT-LICENSE.txt build/licenses/NGT-README.md "$DIR/share/doc/"
+          cp LICENSE THIRD_PARTY_NOTICES.md "$DIR/"
+          tar -czf "dist/$DIR.tar.gz" "$DIR"
+
+      - name: Verify distribution file names
+        run: |
+          # Fail-closed, like the local release gates: exactly one file of
+          # each kind must exist, and every name must carry the version from
+          # pg_ngt.control.
+          shopt -s nullglob
+          ARCH=$(uname -m)
+          bad=0
+          for pat in \
+            "dist/pg_ngt-$PGNGT_VERSION-*.whl" \
+            "dist/pg_ngt-$PGNGT_VERSION.tar.gz" \
+            "dist/pg-ngt-$PGNGT_VERSION.tgz" \
+            "dist/pg-ngt-go-$PGNGT_VERSION.tar.gz" \
+            "dist/pg-ngt-$PGNGT_VERSION-pg18-linux-$ARCH.tar.gz"; do
+            files=($pat)
+            if (( ${#files[@]} != 1 )); then
+              echo "::error::expected exactly 1 match for $pat, found ${#files[@]}"
+              bad=1
+            fi
+          done
+          exit $bad
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}
+          path: dist/
+          if-no-files-found: error
+
+      - name: Install Python client for tests
+        run: |
+          shopt -s nullglob
+          wheels=(dist/pg_ngt-*.whl)
+          if (( ${#wheels[@]} != 1 )); then
+              echo "expected exactly one wheel, found ${#wheels[@]}" >&2
+              exit 1
+          fi
+          python3 -m venv /tmp/pgngt-venv
+          /tmp/pgngt-venv/bin/pip install "${wheels[0]}[psycopg]"
+
+      - name: Install npm package for tests
+        run: |
+          shopt -s nullglob
+          tarballs=(dist/pg-ngt-*.tgz)
+          if (( ${#tarballs[@]} != 1 )); then
+              echo "expected exactly one tarball, found ${#tarballs[@]}" >&2
+              exit 1
+          fi
+          npm install --ignore-scripts --no-audit --no-fund \
+            --prefix /tmp/pgngt-consumer pg "$PWD/${tarballs[0]}"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+
+      - name: Export client tool paths
+        run: |
+          echo "PGNGT_TEST_PYTHON=/tmp/pgngt-venv/bin/python" >> "$GITHUB_ENV"
+          echo "PGNGT_TEST_NODE=$(command -v node)" >> "$GITHUB_ENV"
+          echo "PGNGT_NODE_PACKAGE=/tmp/pgngt-consumer/node_modules" >> "$GITHUB_ENV"
+          echo "PGNGT_TEST_GO=$(command -v go)" >> "$GITHUB_ENV"
+
+      - name: Full test suite (disposable cluster)
+        env:
+          PGNGT_TEST_PREFIX: /usr/lib/postgresql/18
+          PGNGT_TEST_PORT: 55432
+        run: |
+          set -o pipefail
+          if ! bash scripts/test-local.sh 2>&1 | tee /tmp/pgngt-test.log; then
+            # GitHub caps error annotations at ~10 per step and a raw tail is
+            # all traceback frames, which hid the actual message. Emit only
+            # error-relevant lines, then the server log tail: a dying psql
+            # usually means a crashed backend, and server.log records the
+            # terminating signal.
+            grep -E "AssertionError|ERROR|FATAL|PANIC|terminated|out of memory|closed|lost|signal|psql:" \
+              /tmp/pgngt-test.log | tail -4 > /tmp/pgngt-test-errors.txt || true
+            while IFS= read -r line; do
+              echo "::error::test: $line"
+            done < /tmp/pgngt-test-errors.txt
+            work=$(sed -n 's/^Isolated test cluster: //p' /tmp/pgngt-test.log | tail -1)
+            if [[ -n "$work" && -f "$work/server.log" ]]; then
+              tail -5 "$work/server.log" > /tmp/pgngt-server-log.txt || true
+              while IFS= read -r line; do
+                echo "::error::server: $line"
+              done < /tmp/pgngt-server-log.txt
+            else
+              echo "::error::server log not found (work='$work')"
+            fi
+            exit 1
+          fi
+
+  release:
+    name: Publish the GitHub Release
+    runs-on: ubuntu-24.04
+    needs: build
+    # Only a v* tag push publishes.  Manual dispatch builds and tests only.
+    if: startsWith(github.ref, 'refs/tags/v')
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag against the extension version
+        run: |
+          VER=$(awk -F"'" '/default_version/{print $2}' pg_ngt.control)
+          if [ "$GITHUB_REF_NAME" != "v$VER" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the extension version $VER"
+            exit 1
+          fi
+          echo "PGNGT_VERSION=$VER" >> "$GITHUB_ENV"
+
+      - name: Download the x86_64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-ubuntu-24.04
+          path: dist
+
+      - name: Download the ARM64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-ubuntu-24.04-arm
+          path: dist-arm
+
+      - name: Assemble the release inventory
+        run: |
+          # The client packages are architecture-independent and are taken
+          # from the x86_64 build; the extension bundle is taken from both.
+          # Fail-closed: the release is assembled only when exactly the
+          # expected files exist.
+          shopt -s nullglob
+          cp dist-arm/pg-ngt-"$PGNGT_VERSION"-pg18-linux-aarch64.tar.gz dist/
+          cd dist
+          bad=0
+          for pat in \
+            "pg_ngt-$PGNGT_VERSION-py3-none-any.whl" \
+            "pg_ngt-$PGNGT_VERSION.tar.gz" \
+            "pg-ngt-$PGNGT_VERSION.tgz" \
+            "pg-ngt-go-$PGNGT_VERSION.tar.gz" \
+            "pg-ngt-$PGNGT_VERSION-pg18-linux-x86_64.tar.gz" \
+            "pg-ngt-$PGNGT_VERSION-pg18-linux-aarch64.tar.gz"; do
+            files=($pat)
+            if (( ${#files[@]} != 1 )); then
+              echo "::error::expected exactly 1 match for $pat, found ${#files[@]}"
+              bad=1
+            fi
+          done
+          exit $bad
+
+      - name: Write the checksums
+        run: |
+          cd dist
+          sha256sum pg_ngt-*.whl pg_ngt-*.tar.gz pg-ngt-*.tgz \
+            pg-ngt-go-*.tar.gz pg-ngt-*-pg18-linux-*.tar.gz | sort -k2 > sha256sums.txt
+          cat sha256sums.txt
+
+      - name: Publish the release
+        run: |
+          cat > notes.md <<'EOF'
+          pg_ngt @VER@ — NGT approximate nearest-neighbor indexes for PostgreSQL and pgvector.
+
+          ## Server extension bundles
+
+          | file | platform |
+          |------|----------|
+          | `pg-ngt-@VER@-pg18-linux-x86_64.tar.gz` | PostgreSQL 18, Linux x86_64 |
+          | `pg-ngt-@VER@-pg18-linux-aarch64.tar.gz` | PostgreSQL 18, Linux aarch64 (ARM64) |
+
+          Each bundle contains `lib/pg_ngt.so`, the control and SQL files under
+          `share/extension/`, and the license set. Copy them into the matching
+          directories of the PostgreSQL 18 installation (`pg_config --pkglibdir`
+          and `--sharedir/extension`), or build from source for other
+          configurations (see README.md). The pgvector extension must be
+          installed on the server. NGT v2.9.2 is statically linked from pinned
+          upstream sources with `-march=native` disabled and LTO off, so no
+          machine-specific instructions are required.
+
+          ## Client packages
+
+          | file | kind |
+          |------|------|
+          | `pg_ngt-@VER@-py3-none-any.whl` | Python wheel (import name `pgngt`) |
+          | `pg_ngt-@VER@.tar.gz` | Python sdist |
+          | `pg-ngt-@VER@.tgz` | Node.js package (npm) |
+          | `pg-ngt-go-@VER@.tar.gz` | Go client sources |
+
+          The clients talk to a server that has the extension installed; they
+          bundle no native code and are not published to any package registry.
+          `sha256sums.txt` lists the SHA-256 digests of all files above.
+          EOF
+          sed -i "s/@VER@/$PGNGT_VERSION/g" notes.md
+          # Fails if a release for this tag already exists (fail-closed).
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "pg-ngt $PGNGT_VERSION" \
+            --notes-file notes.md

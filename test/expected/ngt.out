@@ -1,0 +1,174 @@
+CREATE TABLE ngt_items (id integer PRIMARY KEY, embedding vector(3));
+INSERT INTO ngt_items VALUES
+    (1, '[0,0,0]'), (2, '[1,0,0]'), (3, '[3,0,0]'),
+    (4, '[6,0,0]'), (5, NULL);
+CREATE INDEX ngt_items_idx ON ngt_items USING ngt (embedding vector_l2_ops);
+SET enable_seqscan = off;
+SET ngt.search_candidates = 100;
+EXPLAIN (COSTS OFF)
+SELECT id FROM ngt_items ORDER BY embedding <-> '[0.25,0,0]' LIMIT 3;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Limit
+   ->  Index Scan using ngt_items_idx on ngt_items
+         Order By: (embedding <-> '[0.25,0,0]'::vector)
+(3 rows)
+
+SELECT array_agg(id) FROM
+    (SELECT id FROM ngt_items ORDER BY embedding <-> '[0.25,0,0]' LIMIT 3) AS nearest;
+ array_agg 
+-----------
+ {1,2,3}
+(1 row)
+
+SELECT id, embedding <-> '[0.25,0,0]' AS distance
+FROM ngt_items ORDER BY embedding <-> '[0.25,0,0]' LIMIT 3;
+ id | distance 
+----+----------
+  1 |     0.25
+  2 |     0.75
+  3 |     2.75
+(3 rows)
+
+BEGIN;
+INSERT INTO ngt_items VALUES (6, '[0.1,0,0]');
+SELECT id FROM ngt_items ORDER BY embedding <-> '[0.1,0,0]' LIMIT 1;
+ id 
+----
+  6
+(1 row)
+
+ROLLBACK;
+SELECT id FROM ngt_items ORDER BY embedding <-> '[0.1,0,0]' LIMIT 1;
+ id 
+----
+  1
+(1 row)
+
+UPDATE ngt_items SET embedding = '[10,0,0]' WHERE id = 2;
+DELETE FROM ngt_items WHERE id = 1;
+VACUUM ngt_items;
+SELECT array_agg(id) FROM
+    (SELECT id FROM ngt_items ORDER BY embedding <-> '[0.25,0,0]' LIMIT 3) AS nearest;
+ array_agg 
+-----------
+ {3,4,2}
+(1 row)
+
+INSERT INTO ngt_items VALUES (1, '[0.2,0,0]');
+SELECT id FROM ngt_items ORDER BY embedding <-> '[0.2,0,0]' LIMIT 1;
+ id 
+----
+  1
+(1 row)
+
+REINDEX INDEX ngt_items_idx;
+SELECT id FROM ngt_items ORDER BY embedding <-> '[0.2,0,0]' LIMIT 1;
+ id 
+----
+  1
+(1 row)
+
+ALTER INDEX ngt_items_idx SET (edge_size_for_creation = 20);
+SELECT id FROM ngt_items ORDER BY embedding <-> '[0.2,0,0]' LIMIT 1;
+ id 
+----
+  1
+(1 row)
+
+SELECT id FROM ngt_items ORDER BY embedding <-> '[1,2]' LIMIT 1;
+ERROR:  pg_ngt expected 3 query dimensions, not 2
+SET ngt.max_scan_vectors = 1;
+SELECT id FROM ngt_items ORDER BY embedding <-> '[0,0,0]' LIMIT 1;
+ERROR:  pg_ngt graph vector limit exceeded (1 vectors)
+RESET ngt.max_scan_vectors;
+SELECT id FROM ngt_items ORDER BY embedding <-> '[0.2,0,0]' LIMIT 1;
+ id 
+----
+  1
+(1 row)
+
+CREATE TABLE ngt_empty (embedding vector(3));
+CREATE INDEX ON ngt_empty USING ngt (embedding vector_l2_ops);
+SELECT count(*) FROM
+    (SELECT * FROM ngt_empty ORDER BY embedding <-> '[0,0,0]' LIMIT 1) AS nearest;
+ count 
+-------
+     0
+(1 row)
+
+CREATE TABLE ngt_untyped (embedding vector);
+CREATE INDEX ON ngt_untyped USING ngt (embedding vector_l2_ops);
+ERROR:  pg_ngt requires vector(n) with 1 to 2000 dimensions
+CREATE UNLOGGED TABLE ngt_unlogged (embedding vector(3));
+CREATE INDEX ON ngt_unlogged USING ngt (embedding vector_l2_ops);
+ERROR:  pg_ngt currently supports only permanent heap tables
+CREATE INDEX CONCURRENTLY ngt_concurrent_idx ON ngt_items USING ngt (embedding vector_l2_ops);
+ERROR:  pg_ngt does not yet support concurrent index builds
+DROP INDEX ngt_concurrent_idx;
+-- pgvector's inner-product ordering cannot be served: NGT's float
+-- InnerProduct mode degenerates to L2 graph semantics internally, so the
+-- rejection must happen when a build actually selects that metric.
+CREATE OPERATOR CLASS ngt_ip_rejected FOR TYPE vector USING ngt AS
+    OPERATOR 1 <#> (vector, vector) FOR ORDER BY float_ops,
+    FUNCTION 1 inner_product(vector, vector);
+CREATE INDEX ON ngt_items USING ngt (embedding ngt_ip_rejected);
+ERROR:  pg_ngt supports only pgvector's vector type with L2, cosine or L1 distance
+HINT:  Use vector_l2_ops, vector_cosine_ops or vector_l1_ops in the opclass.
+SELECT NOT amvalidate(oid) AS invalid FROM pg_opclass WHERE opcname = 'ngt_ip_rejected';
+INFO:  pg_ngt requires pgvector's vector type with the L2, cosine or L1 distance support function
+ invalid 
+---------
+ t
+(1 row)
+
+DROP OPERATOR CLASS ngt_ip_rejected USING ngt;
+-- Cosine and L1 opclasses order by their own pgvector distance function,
+-- and the metric is derived from the opclass, not stored elsewhere.
+CREATE TABLE ngt_cos (id integer, embedding vector(3));
+INSERT INTO ngt_cos VALUES (1, '[2,0,0]'), (2, '[0,3,0]'), (3, '[-4,0,0]');
+CREATE INDEX ngt_cos_idx ON ngt_cos USING ngt (embedding vector_cosine_ops);
+CREATE INDEX ngt_l1_idx ON ngt_cos USING ngt (embedding vector_l1_ops);
+EXPLAIN (COSTS OFF)
+SELECT id FROM ngt_cos ORDER BY embedding <=> '[1,0,0]' LIMIT 3;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Limit
+   ->  Index Scan using ngt_cos_idx on ngt_cos
+         Order By: (embedding <=> '[1,0,0]'::vector)
+(3 rows)
+
+SELECT id, embedding <=> '[1,0,0]' AS distance
+FROM ngt_cos ORDER BY embedding <=> '[1,0,0]' LIMIT 3;
+ id | distance 
+----+----------
+  1 |        0
+  2 |        1
+  3 |        2
+(3 rows)
+
+SELECT id, embedding <+> '[1,0,0]' AS distance
+FROM ngt_cos ORDER BY embedding <+> '[1,0,0]' LIMIT 3;
+ id | distance 
+----+----------
+  1 |        1
+  2 |        4
+  3 |        5
+(3 rows)
+
+-- Neither index serves an operator outside its own opclass.
+EXPLAIN (COSTS OFF)
+SELECT id FROM ngt_cos ORDER BY embedding <-> '[1,0,0]' LIMIT 3;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Limit
+   ->  Sort
+         Sort Key: ((embedding <-> '[1,0,0]'::vector))
+         ->  Seq Scan on ngt_cos
+               Disabled: true
+(5 rows)
+
+DROP TABLE ngt_cos;
+RESET enable_seqscan;
+RESET ngt.search_candidates;
+DROP TABLE ngt_items, ngt_empty, ngt_untyped, ngt_unlogged;

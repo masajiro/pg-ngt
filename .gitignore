@@ -1,0 +1,14 @@
+/.deps/
+/build/
+/vendor/NGT/
+*.o
+*.so
+*.bc
+__pycache__/
+/results/
+/regression.diffs
+/regression.out
+/tmp_check/
+/dist/
+*.egg-info/
+node_modules/
