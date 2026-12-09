@@ -6,6 +6,8 @@ NGT's existing C++ implementation is statically linked, while the integration wi
 
 **Experimental. Not a finished product for production use or for performance evaluation.**
 
+Using pg-ngt from an AI coding agent? Start with [AGENTS.md](AGENTS.md): the machine-oriented integration facts (install order, exact API names, error signatures).
+
 ## Current implementation (0.0.0)
 
 - Targets PostgreSQL 18 on Linux/GCC. The initial verification environment is ARM64.
