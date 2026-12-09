@@ -3,7 +3,7 @@ import { registerTypes as registerVectorTypes } from 'pgvector/pg';
 import { toSql } from 'pgvector';
 
 export { toSql };
-export const version = '0.8.0';
+export const version = '0.1.0';
 
 export class ServerExtensionNotInstalled extends Error {
   constructor(message) {

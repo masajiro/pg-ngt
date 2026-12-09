@@ -16,7 +16,10 @@ the design rationale.
 ## Install order (server side)
 
 1. PostgreSQL 18 (bundles are built against the PG 18 server ABI).
-2. pgvector (the extension indexes the `vector` type).
+2. pgvector. The extension indexes the `vector` type and its `<->`,
+   `<=>`, and `<+>` operators; L1 (`<+>`) exists since pgvector 0.5.0,
+   which is therefore the minimum for the L1 operator class. Verified
+   with pgvector v0.8.7; other pgvector versions are untested.
 3. The bundle `pg-ngt-<VERSION>-pg18-<os>-<arch>.tar.gz` contains `lib/`
    and `share/` under one top-level directory. Merge them into the
    PostgreSQL installation prefix (write access required), e.g.:
@@ -29,6 +32,18 @@ the design rationale.
 Bundles published so far: linux-x86_64 and linux-aarch64. No macOS,
 Windows, or PostgreSQL 19 bundles exist; other platforms build from
 source (README.md).
+
+A minimal end-to-end check after installation:
+
+    CREATE TABLE items (embedding vector(3));
+    INSERT INTO items VALUES ('[1,2,3]');
+    CREATE INDEX items_ngt ON items USING ngt (embedding vector_l2_ops);
+    SET enable_seqscan = off;
+    SELECT embedding FROM items ORDER BY embedding <-> '[1,2,3]' LIMIT 1;
+
+For a full worked example — `EXPLAIN (ANALYZE, BUFFERS)` plans, cosine
+and L1 operator classes, `ngt_cache_stats()`, and snapshots — see the
+"SQL usage example" section of README.md.
 
 ## Integrity
 
@@ -67,6 +82,11 @@ asset file name carry the same version.
     result distances, which may differ by floating-point rounding)
   - `ngt.use_snapshots` (boolean)
   - `ngt.snapshot_gc_interval` (integer seconds; `0` disables timed sweeps)
+
+Update path: `ALTER EXTENSION pg_ngt UPDATE TO '<version>';` applies the
+shipped update script. Update scripts published so far are no-ops (the
+SQL surface is unchanged since 0.0.0), so existing indexes and published
+snapshots remain valid.
 
 ## Hard constraints
 
@@ -260,10 +280,29 @@ and shared_buffers are not included.
   from PyPI; the `[psycopg]` extra adds psycopg[binary].
 - Node.js: tarball `pg-ngt-<VERSION>.tgz`
   (`npm install <tarball URL>`); helpers over `pg` with pgvector types,
-  TypeScript declarations included.
+  TypeScript declarations included. Exports: `registerTypes`,
+  `createExtensions`, `createIndex`, `publishSnapshot`, `dropSnapshot`,
+  `gcSnapshots`, `cacheStats`, `clearCache`, `toSql`,
+  `ServerExtensionNotInstalled`.
 - Go: module `github.com/masajiro/pg-ngt/go`, archived as
   `pg-ngt-go-<VERSION>.tar.gz`; version pins use `go/v<VERSION>` tags
-  (published from version 0.1.0 onward).
+  (published from version 0.1.0 onward). Exports: `RegisterTypes`,
+  `CreateExtensions`, `CreateIndex`, `PublishSnapshot`, `DropSnapshot`,
+  `GCSnapshots`, `CacheStats`, `ClearCache` (with `IndexOptions`,
+  `SnapshotInfo`, `GCStats`, `Stats` types).
+
+## Troubleshooting
+
+Symptom-first map for search integration problems. The mechanisms are in
+Engine behavior and Operational limitations; exact error texts are in
+Error signatures below.
+
+| Symptom | Likely cause | What to do |
+| --- | --- | --- |
+| The planner does not use the NGT index | The operator does not match the index's operator class (e.g. `<=>` against a `vector_l2_ops` index), or the planner prefers a sequential scan (e.g. a tiny table) | Check with `EXPLAIN (ANALYZE, BUFFERS)` and `SET LOCAL enable_seqscan = off` (the README "SQL usage example" shows both) and align the operator with the operator class |
+| A search returns fewer rows than LIMIT | Candidate counts are bounded (`ngt.search_candidates`, capped by `ngt.max_candidates`); WHERE conditions, invisible rows, and search misses shrink the result further, and late-arriving closer candidates are dropped | Raise `ngt.search_candidates` / `ngt.max_candidates`, over-fetch and filter client-side, or keep `ngt.iterative_scan` on; this is approximate search, not exact NN (Operational limitations) |
+| Zero rows, or rows silently missing, with `vector_cosine_ops` | Zero-norm (all-zero) vectors: cosine is undefined for them, NGT graph construction can silently drop them, and a zero-norm query vector returns 0 rows | Use `vector_l2_ops` / `vector_l1_ops` for such data (Hard constraints) |
+| `canceling statement due to statement timeout` on the first search after a bulk `INSERT` | Pending registrations are built inside that search statement | Raise `statement_timeout` for the session (Error signatures) |
 
 ## Error signatures
 
