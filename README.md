@@ -8,6 +8,47 @@ NGT's existing C++ implementation is statically linked, while the integration wi
 
 Using pg-ngt from an AI coding agent? Start with [AGENTS.md](AGENTS.md): the machine-oriented integration facts (install order, exact API names, error signatures).
 
+## Quick start
+
+The shortest working path, from the release assets on the [Releases](https://github.com/masajiro/pg-ngt/releases) page. PostgreSQL 18 and pgvector must already be installed; the 0.0.0 bundles cover Linux x86_64 and aarch64 (other platforms build from source — see "Building the server extension" below).
+
+1. Merge the server bundle into the PostgreSQL installation prefix (write access required):
+
+   ```sh
+   tar -xzf pg-ngt-0.0.0-pg18-linux-x86_64.tar.gz \
+       --strip-components=1 -C /usr/lib/postgresql/18
+   ```
+
+2. Enable both extensions in the target database:
+
+   ```sql
+   CREATE EXTENSION vector;
+   CREATE EXTENSION pg_ngt;
+   ```
+
+3. Build an index and search it:
+
+   ```sql
+   CREATE TABLE items (id bigint PRIMARY KEY, embedding vector(3));
+   INSERT INTO items VALUES (1, '[1,2,3]'), (2, '[4,5,6]'), (3, '[1,2,4]');
+
+   CREATE INDEX items_ngt_idx ON items
+   USING ngt (embedding vector_l2_ops);
+
+   SELECT id, embedding <-> '[1,2,3]' AS distance
+   FROM items ORDER BY embedding <-> '[1,2,3]' LIMIT 2;
+   ```
+
+4. (Optional) Use the same server from your application through a client library:
+
+   ```sh
+   pip install "pg-ngt[psycopg] @ https://github.com/masajiro/pg-ngt/releases/download/v0.0.0/pg_ngt-0.0.0-py3-none-any.whl"
+   ```
+
+   The Python, Node.js, and Go sections below cover the full client APIs.
+
+Everything below this section is reference material: implementation status and limitations, the client APIs, the server build instructions, and the full SQL surface including snapshots. Design notes are in [docs/](docs/).
+
 ## Current implementation (0.0.0)
 
 - Targets PostgreSQL 18 on Linux/GCC. The initial verification environment is ARM64.
