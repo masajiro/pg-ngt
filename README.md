@@ -47,54 +47,34 @@ The shortest working path, from the release assets on the [Releases](https://git
 
    The Python, Node.js, and Go sections below cover the full client APIs.
 
-Everything below this section is reference material: implementation status and limitations, the client APIs, the server build instructions, and the full SQL surface including snapshots. Design notes are in [docs/](docs/).
+Everything below this section is reference material: how the engine behaves, its limitations, the client APIs, the server build instructions, and the full SQL surface including snapshots. The detailed behavioral and diagnostic reference for machines is [AGENTS.md](AGENTS.md); design notes are in [docs/](docs/).
 
-## Current implementation (0.0.0)
+## How it works
 
-- Targets PostgreSQL 18 on Linux/GCC. The initial verification environment is ARM64.
-- `vector(n)` with 1–2,000 dimensions. Three distance types: L2, cosine, and L1 (see "Distance types and operator classes" below).
-- `CREATE INDEX ... USING ngt` and `ORDER BY embedding <-> query LIMIT k` (cosine `<=>` and L1 `<+>` work the same way).
-- Index maintenance for INSERT / UPDATE, exclusion of NULLs, and invalidation of stale references by VACUUM.
-- Vectors and TIDs are stored in PostgreSQL index pages; page updates use Generic WAL.
-- The NGT graph/tree and the ID → TID mapping are cached per backend (connection) and reused for searches against the same index.
-- **An administrator can persist the graph to disk ahead of time.** After a different connection or a restart, the saved graph and ID mapping are loaded and only the deltas from the deletion log and new registrations are applied. Missing, corrupt, or incompatible save files fall back to building from the PostgreSQL records.
-- **Stale save files are collected automatically.** On DDL completion and on extension use, old physical generations, configurations, dropped objects, and leftovers from interrupted creation are examined. Targets whose load, publish, or DDL operations conflict are skipped without waiting and retried next time.
-- Caches are managed using the update generation, VACUUM generation, append position, and snapshot-area identity tags recorded in WAL.
-- **Live object count, maximum ID, and unbuilt IDs are tracked separately.** On an unused graph, VACUUM removes objects it considers obsolete with NGT's `remove()`, and freed IDs are reused with `insert()`.
-- **Deletion handling reads only the unprocessed deletion position log.** Deletion flags, the log, and the update generation are published in the same Generic WAL record and processed with per-connection read positions and a position-to-ID reverse map. The whole maximum-ID range is never re-scanned.
-- `createIndex()` runs over the list of unbuilt IDs. Builds are not skipped even when the live count and maximum ID are unchanged, such as for same-count additions or low-ID reuse.
-- Graphs in use are never mutated or freed; a new generation is built separately when needed. REINDEX, configuration changes, and snapshot-area replacement rebuild.
-- **Searches never take a table-wide ShareLock.** Saved records are rechecked right before a candidate is returned, and the page pin is held until row delivery; VACUUM waits for the pin with a cleanup lock.
-- Row visibility, HOT chain handling, and WHERE conditions remain PostgreSQL's responsibility.
-- When results run short, the candidate count is doubled and the search retried with deduplication; late-arriving candidates closer than an already-returned distance are dropped to preserve ascending order.
-- **Deduplication never allocates an array sized to the maximum ID.** Up to 16 entries use a fixed area; only beyond that is a hash set of seen candidate IDs created. Per-search zero initialization and working memory do not scale with the registered object count.
-- **No full-vector copy for distance recomputation is kept.** The cache holds only the NGT graph, row references, and position information.
-- Distance handling is selected with `ngt.distance_mode`. The default `sql` computes SQL distances with a single-candidate reuse buffer; `native` uses NGT's result distances directly in candidate order.
-- C++ exceptions are caught inside the NGT bridge layer; reference counting and memory-context teardown release caches safely.
-- Calls outside NGT graph construction are bounded to at most 64, with cancellation checked between calls. The base batch is 512 objects, widening with larger additions. Rather than accumulating 512 objects, a build runs before a search whenever even one unapplied registration exists. A failed graph is discarded.
-- `ngt_cache_stats()` and `ngt_clear_cache()` inspect and clear the current connection's cache.
+pg-ngt targets PostgreSQL 18 on Linux/GCC (initial verification on ARM64).
 
-### Important limitations
+### Indexing and search
 
-- **Graph memory is not shared between connections.** Saved graphs reuse build results; they are not mmap-shared. Each connection needs memory for file loading/validation and for its private graph. If nothing is published or the published files do not match, a full build runs. Automatic background building and saving are not implemented.
-- Deletion handling performs a position binary search and record checks for K unprocessed events (typically O(K log R), where R is the reverse-map entry count). Repairing NGT after mass deletions and occasional reverse-map compaction can be expensive. VACUUM's scan of saved pages is still required.
-- A reverse map of 12 bytes per entry (position/ID) is kept as extra metadata. This increases allocated capacity but adds no full vector copy. The reverse map is compacted when, for example, deleted entries exceed half.
-- The deletion log is retained for old readers. Recycling of the log pages themselves is not implemented; REINDEX is currently the collection path. A connection's initial build must skip stale log pages.
-- ID reuse dampens high-water growth but does not immediately shrink the mapping or NGT's allocated space. After a large shrink, disable saved-graph use temporarily, clear the cache, and rebuild/republish (see below).
-- VACUUM waits for page pins held by returned candidates. Long-lived cursors can delay VACUUM of their pages, though they do not occupy the metapage while waiting.
-- Candidates are capped by `ngt.max_candidates`. WHERE conditions, invisible rows, and search misses can return fewer rows than LIMIT. Because late-arriving closer candidates are dropped, this is not exact nearest-neighbor search.
-- **The fixed 10,000 / 1,000,000 object limits are gone.** With `ngt.max_scan_vectors=0` (default) no additional count guard is applied. NGT's ID representation, PostgreSQL's allocation limits, and actual memory/disk capacity remain as constraints.
-- When a count guard is configured explicitly, it applies to the number of non-invalidated index records, not to visible rows. Updates and rollbacks that accumulate dead records require VACUUM. The cache-entry cap applies to unused graphs and never frees graphs in use.
-- **No hard byte limit on NGT memory is implemented.** `work_mem` does not constrain it. Watch connection count, dimensionality, and cached graph count.
-- While a build batch or a single native search is running, cancellation checks may be delayed until it returns.
-- The first search after a bulk `INSERT` applies the pending registrations within that search statement. Tens of thousands of rows, or a slow machine, can exceed a `statement_timeout` configured for the session (the PostgreSQL default is 0, i.e. no limit); when bulk loading, raise it for the session, e.g. `SET statement_timeout = '120s'`.
-- Persistent heap tables only. UNLOGGED / TEMP tables, parallel build, parallel scan, and CREATE INDEX CONCURRENTLY are unsupported.
-- NGT index scans on standbys are unsupported. Cache invalidation and row-reference reuse during WAL replay, and recovery conflicts, need separate work.
-- VACUUM only invalidates; it does not reclaim page capacity. Use REINDEX to reclaim space.
-- Other distances, halfvec / sparsevec / bit, and custom operator classes are unsupported.
-- Even with WAL, no comprehensive crash, replication, or backup compatibility guarantee is made yet.
-- Installing the extension requires server administration privileges.
-- The prototype's on-disk format may still change; future updates may require index rebuilds.
+`CREATE INDEX ... USING ngt` builds an NGT graph over the column's vectors; the operator class (L2, cosine, or L1 — see "Distance types and operator classes" below) selects both the SQL distance and the NGT metric. A search runs `ORDER BY <column> <operator> <query> LIMIT k` through the index and returns candidates in ascending distance order. PostgreSQL stays in charge of row visibility (MVCC), HOT chains, and WHERE conditions; the index proposes candidates and rechecks each one right before delivery, so searches never take a table-wide lock.
+
+### Caching and snapshots
+
+Each connection caches the graph it works with and reuses it across searches, applying deletions and new registrations incrementally instead of rebuilding. An administrator can publish the graph to disk with `ngt_publish_snapshot()`; later connections load the saved graph and replay only the deltas, and missing, corrupt, or incompatible files fall back to building from the table. Old generations are collected automatically on DDL and during extension use.
+
+### Approximate semantics
+
+When a query needs more candidates than the first search returned, the candidate count is doubled (up to `ngt.max_candidates`) and the search is retried with deduplication. Candidate caps, WHERE filters, and invisible rows can return fewer rows than LIMIT — this is approximate nearest-neighbor search, not an exact one.
+
+The complete behavioral specification — cache generations, deletion handling, ID reuse, locking, build batching, and the diagnostics counters — is in [AGENTS.md](AGENTS.md); the design rationale is in [docs/architecture.md](docs/architecture.md).
+
+## Limitations
+
+The full list, with the operational details behind each item, is in [AGENTS.md](AGENTS.md) ("Hard constraints" and "Operational limitations"). The ones most likely to matter in practice:
+
+- **Support boundaries**: persistent heap tables only — UNLOGGED / TEMP tables, parallel build and scan, `CREATE INDEX CONCURRENTLY`, and standby scans are unsupported. `vector(n)` with 1–2,000 dimensions; only the three operator classes (no `halfvec` / `sparsevec` / `bit`, no custom opclasses, no inner product).
+- **Memory**: graphs are per connection and never shared; there is no hard byte limit on NGT memory (`work_mem` does not constrain it). Watch connection count, dimensionality, and `ngt.cache_entries`.
+- **Maintenance**: VACUUM invalidates stale references but does not reclaim index space — use REINDEX. The first search after a bulk `INSERT` applies pending registrations within that statement; raise `statement_timeout` when bulk loading.
+- **Maturity**: no comprehensive crash, replication, or backup guarantee yet; the on-disk format may still change and require index rebuilds; installing the extension requires administrator privileges.
 
 ## Using from Python (pip)
 
@@ -273,7 +253,7 @@ FROM items ORDER BY embedding <-> '[1,2,3]' LIMIT 2;
 The planner's cost model is a rough estimate tuned for warm caches; it does not yet account accurately for the initial build cost.
 To inspect the NGT scan path on a small table, temporarily apply the following.
 
-### Distance types and operator classes (0.0.0)
+### Distance types and operator classes
 
 The opclass chooses the distance function, and the NGT metric matching that function is used for graph build and search.
 The distance kind is not stored in the metapage; it is derived from the opclass every time, so an update that keeps the storage format needs no REINDEX.
@@ -333,16 +313,7 @@ SELECT ngt_cache_stats();
 SELECT ngt_clear_cache();
 ```
 
-In `ngt_cache_stats()`, `builds` counts full builds, `hits` reuses, and `incremental_refreshes` updates that applied deletions/additions.
-`searches` / `expansions` are searches and iterative scans; `cached_graphs` / `cached_vectors` / `active_graphs` show the currently held state. All statistics are for the current connection only.
-`vector_fetches` counts candidates fetched from NGT for SQL distances; `cached_pg_bytes` / `cached_mapping_bytes` are the sizes of the PostgreSQL-side cache and mapping in bytes. NGT's native memory and shared_buffers are not included.
-`native_build_calls` counts successful NGT build calls. `max_candidates` controls candidates per search; it is not a limit on the objects registered in the graph.
-`native_removals` / `id_reuses` count successful removals and ID reuses. Completed calls are counted even if the whole cache update later fails or is discarded.
-`delete_log_events` / `delete_log_pages` are the processed deletion events and log pages; `delete_record_checks` counts target-record checks during deletion handling.
-`cached_reverse_bytes` / `cached_reverse_entries` are the reverse map's allocated size and entry count; entries may include deleted positions before compaction.
-`cached_vectors` is the live NGT object count, `cached_max_id` the maximum ID in the held graph, and `cached_id_slots` the sum of per-graph ID high-water marks. With sparse IDs, the object count and the maximum ID do not match. `pending_registrations` is the number of unbuilt registrations and is 0 for a cleanly published cache.
-`seen_last_ids` / `seen_last_bytes` are the dedup set size and requested size of the most recent search, `seen_last_max_id` that graph's maximum ID, `seen_peak_bytes` the largest observed request, and `seen_hash_promotions` the number of switches to the hash set. Sizes cover the fixed area plus the hash body/buckets; memory-context allocation rounding, transient growth peaks, and NGT memory are not included. Nested searches report the last observed set, not totals across all scans.
-Diagnostic counts are not restricted to RLS-permitted rows, so `ngt_cache_stats()` is by default executable only by the extension owner and superusers. Grant EXECUTE only to roles that need it. `ngt_clear_cache()` only touches the current connection's cache.
+`ngt_cache_stats()` reports per-connection counters only (cache state, activity, deletion log, dedup, snapshot, and collection totals). The complete field dictionary, including the exact meaning of every counter, is in [AGENTS.md](AGENTS.md) under "Diagnostics". Diagnostic counts are not restricted to RLS-permitted rows, so `ngt_cache_stats()` is by default executable only by the extension owner and superusers; grant EXECUTE only to roles that need it. `ngt_clear_cache()` touches only the current connection's cache.
 
 ### Persisting graphs to disk and reusing them
 
@@ -393,11 +364,7 @@ SELECT ngt_publish_snapshot('items_ngt_idx'::regclass);
 RESET ngt.use_snapshots;
 ```
 
-`snapshot_loads` is the number of adopted saved graphs, `snapshot_failures` the loads that failed validation/restore, and
-`snapshot_publications` the successful publish requests. All are per-connection totals; completed loads count even when a later delta update fails.
-A missing file or an unreadable CURRENT is treated as unpublished, so not every rejection lands in `failures`.
-With the same generation, `snapshot_loads` grows while `builds` and `native_build_calls` do not.
-Old saved graphs may need build calls for additions. If a newer generation is already published, an older request does not overwrite it.
+The snapshot counters (`snapshot_loads` / `snapshot_failures` / `snapshot_publications`) are per-connection totals; their exact semantics are in [AGENTS.md](AGENTS.md) under "Diagnostics".
 
 ### Automatic collection of snapshot files
 
@@ -444,9 +411,7 @@ For example, rolling back a DROP INDEX restores the SQL index, but the saved gra
 Dropping the extension also removes the collection event trigger; delete the files remaining in the same database before uninstalling,
 or use collection after reinstalling, or have an administrator remove them while the server is stopped.
 
-`snapshot_gc_runs` and `snapshot_gc_keys_removed` / `snapshot_gc_versions_removed` /
-`snapshot_gc_temporary_files_removed` / `snapshot_gc_databases_removed` / `snapshot_gc_skipped` / `snapshot_gc_errors` in
-`ngt_cache_stats()` are per-connection totals of completed collection runs. `skipped` includes lock conflicts as well as unknown content and unclassifiable areas, and is not a count of distinct targets.
+The collection counters (`snapshot_gc_runs`, `snapshot_gc_keys_removed`, `snapshot_gc_versions_removed`, `snapshot_gc_temporary_files_removed`, `snapshot_gc_databases_removed`, `snapshot_gc_skipped`, `snapshot_gc_errors`) are per-connection totals; their exact semantics are in [AGENTS.md](AGENTS.md) under "Diagnostics".
 
 ### Distance handling
 
@@ -476,21 +441,7 @@ Because PostgreSQL running on this workspace's shared directory crashed even bef
 The native unit test also runs a local copy of the binary, after similar crashes were observed on shared paths.
 Use `PGNGT_TEST_PREFIX` to point at an existing local installation, and `PGNGT_TEST_ROOT` for the test root.
 
-On an ARM64 environment with NGT v2.9.2 / PostgreSQL 18.6 / pgvector v0.8.7, the native unit test, SQL regression tests, and the cache / incremental-update / concurrent-update / VACUUM / HOT / cancellation / post-crash WAL recovery tests are verified.
-HNSW/NGT coexistence on the same column, cache invalidation on DROP, and the combination of RLS with iterative search are also verified.
-The PostgreSQL-side cache capacity being identical at 3 and 2,000 dimensions, and `native` skipping candidate fetch/recompute, are tested as well.
-Cosine/L1 opclass build, search, and plans, distances and ordering in both SQL/native modes, reloading distance-recording snapshots, and the build-time rejection of inner-product opclasses via `amvalidate` are verified.
-Building 18,000 objects with no fixed count limit and incrementally updating to 40,000 and 80,000 are verified: additions of 1 / 512 / 513 objects resulted in 1 / 1 / 2 build calls, and larger additions widen the bound up to 64 calls. Building and operating 10 million real records has not been verified.
-Low-ID reuse, builds where count and max ID are unchanged, sparse IDs, additions after deleting everything, stale snapshots, in-use graph protection, and failures mid delete/add are tested.
-After deleting 1 of 6,000 objects, the record check count being 1; multi-connection read positions; multi-page logs; log/data interleaving; reverse-map compaction; and deletion-log WAL recovery are verified.
-With a maximum ID of 64 or 20,000, the dedup area for one result is 64 bytes. Switching to the hash, rescans, mid-search errors, cursors, and sparse-ID release are verified.
-Snapshot loading on other connections with zero full-build calls; deletion/addition deltas, ID reuse, and sparse/empty graphs from older snapshots; recovery to full builds on CRC corruption or missing files; reference release on publish failure; permissions; concurrent publish/load/drop; and post-crash WAL recovery and reuse are verified.
-For automatic collection: triggering from normal searches/DDL, uncommitted CREATE and rolled-back DROP, skipping on load/publish locks, collecting leftovers after killing a publishing backend, collection after server restart, DROP INDEX/TABLE/DATABASE, protection of unknown content and symlinks, and permissions are verified.
-The Python client is verified with local wheel installation via pip, unit tests, and on a real server: type registration, NGT paths, identifier quoting, transactions, snapshot reuse, and CREATE EXTENSION on a fresh database. See `python/README.md` for Python distribution details.
-The Node.js client is verified with 18 unit tests, TypeScript (ESM/CommonJS) type checks, installing the npm tarball into a separate directory, and on a real server: NGT paths, snapshot reuse, errors/transactions, permissions, and pool connections.
-The Go client is verified with 19 unit tests, go vet, a consumer build using the distribution archive via local replace, and on a real server: NGT paths, snapshot reuse, errors/transactions, permissions, pool connections, and context cancellation (verification toolchain: Go 1.27.4).
-A fresh install of version 0.0.0 (all three operator classes, searches, cache statistics, and the collection event trigger) and repairing a format-3 test metapage via REINDEX without misusing it as format 5 are verified. Update paths will be verified here as update scripts are added with future releases. This is not a full old-binary compatibility test.
-This is not a comprehensive guarantee for production operation, performance, or replication.
+What these tests cover — and what they do not (building and operating 10 million real records, standby scans, and update paths are not yet verified; this is not a comprehensive production, performance, or old-binary-compatibility guarantee) — is listed in [AGENTS.md](AGENTS.md) under "Verification scope". Measurement results from this round are in [docs/benchmark.md](docs/benchmark.md).
 
 ## Next steps
 
