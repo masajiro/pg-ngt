@@ -1,4 +1,4 @@
-# pg_ngt 0.0.0 architecture
+# pg_ngt architecture
 
 This is independently authored PostgreSQL integration code, not a port of
 pgvector's ANN/storage implementation. The installed pgvector public type header

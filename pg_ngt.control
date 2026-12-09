@@ -1,5 +1,5 @@
 comment = 'NGT approximate nearest-neighbor indexes for pgvector (experimental)'
-default_version = '0.0.0'
+default_version = '0.1.0'
 module_pathname = '$libdir/pg_ngt'
 requires = 'vector'
 relocatable = false

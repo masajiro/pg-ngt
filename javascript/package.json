@@ -1,6 +1,6 @@
 {
   "name": "pg-ngt",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Node.js helpers for the pg_ngt PostgreSQL extension and pgvector types",
   "type": "module",
   "main": "./index.js",

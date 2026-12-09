@@ -324,14 +324,17 @@ database); Node.js with 18 unit tests, TypeScript (ESM/CommonJS) type
 checks, tarball installation into a separate directory, and a real
 server; Go with 19 unit tests, go vet, a consumer build via local
 replace, a real server, and context cancellation. A fresh install of
-the current version (all three operator classes, searches, cache
-statistics, and the collection event trigger) and repairing a format-3
-test metapage via REINDEX without misusing it as format 5 are verified.
+the current version, a fresh install pinned to 0.0.0, and the
+0.0.0 → 0.1.0 `ALTER EXTENSION UPDATE` path (all three operator
+classes, searches, cache statistics, and the collection event trigger)
+and repairing a format-3 test metapage via REINDEX without misusing it
+as format 5 are verified.
 
-Not verified: building and operating 10 million real records; update
-paths (they will be covered as update scripts are added; this is not a
-full old-binary compatibility test). This is not a comprehensive
-guarantee for production operation, performance, or replication.
+Not verified: building and operating 10 million real records; old
+binaries' on-disk formats (the 0.0.0 → 0.1.0 SQL update script is a
+verified no-op, but this is not a full old-binary compatibility test).
+This is not a comprehensive guarantee for production operation,
+performance, or replication.
 
 ## Non-facts (do not assume)
 

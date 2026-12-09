@@ -23,7 +23,7 @@ the proxy, use a local replacement (the required version is overridden by the
 `replace` directive):
 
 ```sh
-go mod edit -require=github.com/masajiro/pg-ngt/go@v0.0.0
+go mod edit -require=github.com/masajiro/pg-ngt/go@v0.1.0
 go mod edit -replace=github.com/masajiro/pg-ngt/go=/absolute/path/to/pg-ngt/go
 ```
 
@@ -33,8 +33,8 @@ Add the imports/code below, then resolve dependencies:
 GOPROXY=https://proxy.golang.org go mod tidy
 ```
 
-Alternatively unpack the locally generated `dist/pg-ngt-go-0.0.0.tar.gz` and
-point `replace` at its extracted `pg-ngt-go-0.0.0/` directory. This is a source
+Alternatively unpack the locally generated `dist/pg-ngt-go-0.1.0.tar.gz` and
+point `replace` at its extracted `pg-ngt-go-0.1.0/` directory. This is a source
 archive, **not** an offline dependency bundle.
 pgx/pgvector-go dependencies still need a proxy or a prepopulated module cache.
 Nothing in this module installs/starts PostgreSQL, compiles NGT, installs server

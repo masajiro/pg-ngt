@@ -1,0 +1,6 @@
+-- pg_ngt extension update: 0.0.0 -> 0.1.0
+--
+-- The SQL surface is unchanged between 0.0.0 and 0.1.0: this release updates
+-- documentation, client package versions, and version metadata only.  This
+-- script therefore creates, alters, and drops nothing; existing indexes,
+-- cached graphs, and published snapshots remain valid.

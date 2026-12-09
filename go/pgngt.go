@@ -24,7 +24,7 @@ import (
 	pgxvector "github.com/pgvector/pgvector-go/pgx"
 )
 
-const Version = "0.0.0"
+const Version = "0.1.0"
 
 var (
 	ErrNilConnection               = errors.New("pgngt: connection must not be nil")

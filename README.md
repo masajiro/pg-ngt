@@ -10,12 +10,12 @@ Using pg-ngt from an AI coding agent? Start with [AGENTS.md](AGENTS.md): the mac
 
 ## Quick start
 
-The shortest working path, from the release assets on the [Releases](https://github.com/masajiro/pg-ngt/releases) page. PostgreSQL 18 and pgvector must already be installed; the 0.0.0 bundles cover Linux x86_64 and aarch64 (other platforms build from source — see "Building the server extension" below).
+The shortest working path, from the release assets on the [Releases](https://github.com/masajiro/pg-ngt/releases) page. PostgreSQL 18 and pgvector must already be installed; the 0.1.0 bundles cover Linux x86_64 and aarch64 (other platforms build from source — see "Building the server extension" below).
 
 1. Merge the server bundle into the PostgreSQL installation prefix (write access required):
 
    ```sh
-   tar -xzf pg-ngt-0.0.0-pg18-linux-x86_64.tar.gz \
+   tar -xzf pg-ngt-0.1.0-pg18-linux-x86_64.tar.gz \
        --strip-components=1 -C /usr/lib/postgresql/18
    ```
 
@@ -42,7 +42,7 @@ The shortest working path, from the release assets on the [Releases](https://git
 4. (Optional) Use the same server from your application through a client library:
 
    ```sh
-   pip install "pg-ngt[psycopg] @ https://github.com/masajiro/pg-ngt/releases/download/v0.0.0/pg_ngt-0.0.0-py3-none-any.whl"
+   pip install "pg-ngt[psycopg] @ https://github.com/masajiro/pg-ngt/releases/download/v0.1.0/pg_ngt-0.1.0-py3-none-any.whl"
    ```
 
    The Python, Node.js, and Go sections below cover the full client APIs.
@@ -85,7 +85,7 @@ The Python distribution is named `pg-ngt` and the import name is **`pgngt`**, av
 To install from a locally built wheel, including the driver:
 
 ```sh
-pip install './dist/pg_ngt-0.0.0-py3-none-any.whl[psycopg]'
+pip install './dist/pg_ngt-0.1.0-py3-none-any.whl[psycopg]'
 ```
 
 Nothing has been uploaded to PyPI. If it is published in the future, the name will be `pip install 'pg-ngt[psycopg]'`.
@@ -123,7 +123,7 @@ It targets **Node.js 22.12 or later** and supports ES modules / CommonJS as well
 The server extension is required separately, as with Python. Nothing has been published to the npm registry.
 
 ```sh
-npm install pg ./dist/pg-ngt-0.0.0.tgz
+npm install pg ./dist/pg-ngt-0.1.0.tgz
 ```
 
 ```javascript
@@ -162,7 +162,7 @@ version-pinned use requires a `go/`-prefixed tag such as `go/v0.1.0` (added from
 For the local sources or an extracted distribution archive, point `replace` at them instead.
 
 ```sh
-go mod edit -require=github.com/masajiro/pg-ngt/go@v0.0.0
+go mod edit -require=github.com/masajiro/pg-ngt/go@v0.1.0
 go mod edit -replace=github.com/masajiro/pg-ngt/go=/absolute/path/to/pg-ngt/go
 ```
 
@@ -190,7 +190,7 @@ The server extension is required separately, and the administrator-facing `Creat
 Connections, transactions, and pools are managed by the caller; when using a pool, pass `acquired.Conn()`.
 JSON counters are received losslessly as `uint64` or `json.Number`.
 
-The source archive can be generated with `python3 scripts/package-go.py` as `dist/pg-ngt-go-0.0.0.tar.gz`.
+The source archive can be generated with `python3 scripts/package-go.py` as `dist/pg-ngt-go-0.1.0.tar.gz`.
 It is not a Go module proxy artifact nor an offline dependency bundle.
 See [go/README.md](go/README.md) for usage, context, pools, and local development steps.
 
@@ -441,7 +441,7 @@ Because PostgreSQL running on this workspace's shared directory crashed even bef
 The native unit test also runs a local copy of the binary, after similar crashes were observed on shared paths.
 Use `PGNGT_TEST_PREFIX` to point at an existing local installation, and `PGNGT_TEST_ROOT` for the test root.
 
-What these tests cover — and what they do not (building and operating 10 million real records, standby scans, and update paths are not yet verified; this is not a comprehensive production, performance, or old-binary-compatibility guarantee) — is listed in [AGENTS.md](AGENTS.md) under "Verification scope". Measurement results from this round are in [docs/benchmark.md](docs/benchmark.md).
+What these tests cover — and what they do not (building and operating 10 million real records and standby scans are not yet verified; this is not a comprehensive production, performance, or old-binary-compatibility guarantee) — is listed in [AGENTS.md](AGENTS.md) under "Verification scope". Measurement results from this round are in [docs/benchmark.md](docs/benchmark.md).
 
 ## Next steps
 
