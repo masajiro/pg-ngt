@@ -42,10 +42,11 @@ asset file name carry the same version.
   `vector_cosine_ops` (`<=>`), `vector_l1_ops` (`<+>`). The distance
   operators come from pgvector.
 - Functions:
-  - `ngt_cache_stats() RETURNS jsonb` — per-backend counters
-    (`cached_vectors`, `builds`, `native_build_calls`,
-    `pending_registrations`, `incremental_refreshes`); execute is
-    revoked from PUBLIC.
+  - `ngt_cache_stats() RETURNS jsonb` — per-backend counters (e.g.
+    `cached_vectors`, `builds`, `native_build_calls`,
+    `pending_registrations`, `incremental_refreshes`; many more exist —
+    the full field dictionary is in README.md); execute is revoked
+    from PUBLIC.
   - `ngt_clear_cache() RETURNS void`
   - `ngt_publish_snapshot(regclass) RETURNS jsonb`,
     `ngt_drop_snapshot(regclass) RETURNS integer`,
@@ -62,6 +63,24 @@ asset file name carry the same version.
     result distances, which may differ by floating-point rounding)
   - `ngt.use_snapshots` (boolean)
   - `ngt.snapshot_gc_interval` (integer seconds; `0` disables timed sweeps)
+
+## Hard constraints
+
+- `vector(n)` columns support 1–2,000 dimensions.
+- Persistent heap tables only. UNLOGGED / TEMP tables, parallel
+  build, parallel scan, `CREATE INDEX CONCURRENTLY`, and NGT index
+  scans on standbys are unsupported.
+- Only the three `vector` operator classes listed above; no
+  `halfvec` / `sparsevec` / `bit`, no custom operator classes.
+- Inner product is deliberately not exposed: an index with
+  `vector_ip_ops` (`<#>`) is rejected at index-build time because
+  NGT's float inner product falls back to L2 and would not behave as
+  MIPS maximization.
+- Zero-norm (all-zero) vectors with `vector_cosine_ops`: cosine is
+  undefined for the zero vector; NGT graph construction can silently
+  drop zero-norm rows (nondeterministically), and a zero-norm query
+  vector returns 0 rows. Use `vector_l2_ops` / `vector_l1_ops` for
+  such data (they handle zero-norm vectors exactly).
 
 ## Clients
 
@@ -88,8 +107,9 @@ asset file name carry the same version.
 - `ERROR:  canceling statement due to statement timeout` during the
   first search after a bulk `INSERT`: pending vectors are refreshed
   inside that search statement. Large batches (tens of thousands of
-  rows) or slow machines can exceed a 10 s session limit; raise it for
-  the session, e.g. `SET statement_timeout='120s';`.
+  rows) or slow machines can exceed a session-configured
+  `statement_timeout` (e.g. 10 s; PostgreSQL's default is 0, i.e. no
+  limit); raise it for the session, e.g. `SET statement_timeout='120s';`.
 - Building from source against an LLVM-enabled server (Debian/PGDG
   packages) with no clang installed fails in PGXS bitcode steps: pass
   `with_llvm=no` to `make` (README.md).

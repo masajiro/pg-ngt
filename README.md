@@ -87,6 +87,7 @@ Everything below this section is reference material: implementation status and l
 - When a count guard is configured explicitly, it applies to the number of non-invalidated index records, not to visible rows. Updates and rollbacks that accumulate dead records require VACUUM. The cache-entry cap applies to unused graphs and never frees graphs in use.
 - **No hard byte limit on NGT memory is implemented.** `work_mem` does not constrain it. Watch connection count, dimensionality, and cached graph count.
 - While a build batch or a single native search is running, cancellation checks may be delayed until it returns.
+- The first search after a bulk `INSERT` applies the pending registrations within that search statement. Tens of thousands of rows, or a slow machine, can exceed a `statement_timeout` configured for the session (the PostgreSQL default is 0, i.e. no limit); when bulk loading, raise it for the session, e.g. `SET statement_timeout = '120s'`.
 - Persistent heap tables only. UNLOGGED / TEMP tables, parallel build, parallel scan, and CREATE INDEX CONCURRENTLY are unsupported.
 - NGT index scans on standbys are unsupported. Cache invalidation and row-reference reuse during WAL replay, and recovery conflicts, need separate work.
 - VACUUM only invalidates; it does not reclaim page capacity. Use REINDEX to reclaim space.
